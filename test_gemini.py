@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 from google.genai import types
 from google import genai
 
-#config
+#config テストが終わったら全てTrueに戻すこと
 skiptest1 = True # テスト1をスキップ
 skiptest2 = True # テスト2をスキップ
 verbose = True # テストの詳細を表示

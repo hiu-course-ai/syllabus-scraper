@@ -1,0 +1,61 @@
+# 仮想環境 (Virtual Environment)
+venv/
+.venv/
+env/
+ENV/
+
+# 環境変数・機密情報 (Environment Variables)
+.env
+.env.local
+.env.*.local
+
+# Python キャッシュ & ビルド成果物 (Python Bytecode & Cache)
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ログファイル & 出力データ (Logs & Data Exports)
+*.log
+logs/
+*.json
+*.csv
+data/
+downloads/
+
+# Playwright / ブラウザトレース & キャッシュ (Playwright & Browser Cache)
+.playwright/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# IDE & エディタ設定 (IDE & Editor Settings)
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

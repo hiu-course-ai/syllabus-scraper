@@ -8,6 +8,7 @@ ENV/
 .env
 .env.local
 .env.*.local
+env.md
 
 # Python キャッシュ & ビルド成果物 (Python Bytecode & Cache)
 __pycache__/

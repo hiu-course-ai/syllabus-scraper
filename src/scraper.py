@@ -18,12 +18,12 @@ class RobotsDisallowedError(Exception):
 
 def get_target_years() -> List[str]:
     """
-    現在日付から今年度と次年度の西暦（文字列）を取得します。
+    現在日付から今年度の西暦（文字列）のみを取得します。
+    ※ 2027年度等の未公開年度へのアクセスを防止します。
     """
     now = datetime.now()
     current_academic_year = now.year if now.month >= 4 else now.year - 1
-    next_academic_year = current_academic_year + 1
-    return [str(current_academic_year), str(next_academic_year)]
+    return [str(current_academic_year)]
 
 
 class SyllabusScraper:
@@ -215,43 +215,90 @@ class SyllabusScraper:
         target_info: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
         """
-        一覧ページ上の該当 tr 行をクリックして詳細画面へ移動し、データを取得したのち、
-        `page.goto()` で確実に一覧ページへ復帰します。
+        一覧ページ上で tr をクリックし、アコーディオン展開後に表示される 
+        li をクリックして【新しいタブ】で開いた詳細ページからデータ抽出後、タブを閉じて復帰します。
         """
         list_url = target_info["listUrl"]
         tr_index = target_info["tr_index"]
 
-        # 1. 一覧ページにいない場合は直接アクセス
         if page.url != list_url:
             page.goto(list_url, wait_until="networkidle")
 
+        detail_page: Optional[Page] = None
+
         try:
             page.wait_for_selector("tr.syllabus4-tsuugaku-curriculum-subject", timeout=10000)
-            tr_elements = page.query_selector_all("tr.syllabus4-tsuugaku-curriculum-subject")
+            tr_locator = page.locator("tr.syllabus4-tsuugaku-curriculum-subject").nth(tr_index)
 
-            if tr_index >= len(tr_elements):
+            # 1. 対象の tr 行を画面内へスクロールしてクリック（アコーディオンを展開）
+            tr_locator.scroll_into_view_if_needed()
+            tr_locator.click(force=True)
+            page.wait_for_timeout(600)
+
+            # 2. 新しいタブのオープンを待機・捕捉しながら li をクリック
+            context = page.context
+
+            try:
+                with context.expect_page(timeout=10000) as new_page_info:
+                    click_success = page.evaluate(r"""
+                        (index) => {
+                            const trs = Array.from(document.querySelectorAll("tr.syllabus4-tsuugaku-curriculum-subject"));
+                            const tr = trs[index];
+                            if (!tr) return false;
+
+                            let targetLi = tr.querySelector("li.syllabus4-tsuugaku-curriculum-syllabus-link");
+                            if (!targetLi && tr.parentElement) {
+                                const lis = Array.from(tr.parentElement.querySelectorAll("li.syllabus4-tsuugaku-curriculum-syllabus-link"));
+                                targetLi = lis.find(el => el.offsetWidth > 0 && el.offsetHeight > 0);
+                            }
+                            if (!targetLi) {
+                                const allLis = Array.from(document.querySelectorAll("li.syllabus4-tsuugaku-curriculum-syllabus-link"));
+                                targetLi = allLis.find(el => el.offsetWidth > 0 && el.offsetHeight > 0);
+                            }
+
+                            if (targetLi) {
+                                targetLi.scrollIntoView({ block: 'center', inline: 'center' });
+                                const evt = new MouseEvent('click', { bubbles: true, cancelable: true, view: window });
+                                targetLi.dispatchEvent(evt);
+                                if (typeof targetLi.click === 'function') {
+                                    targetLi.click();
+                                }
+                                return true;
+                            }
+                            return false;
+                        }
+                    """, tr_index)
+
+                    if not click_success:
+                        self.logger.warning(f"展開された li 要素が見つからないかクリックに失敗しました (tr_index={tr_index})。")
+                        return None
+
+                detail_page = new_page_info.value
+
+            except Exception as e:
+                self.logger.warning(f"新しいタブの検出に失敗またはタイムアウトしました (tr_index={tr_index}): {e}")
                 return None
 
-            tr_elem = tr_elements[tr_index]
-
-            # 2. tr をクリックして詳細画面へ遷移
-            tr_elem.click()
-            page.wait_for_load_state("networkidle")
-            page.wait_for_timeout(1500)
-
-            full_url = page.url
+            # 3. 新しく開いた詳細タブ (detail_page) の読み込み完了を待機し、URLをログ出力
+            detail_page.wait_for_load_state("networkidle")
+            full_url = detail_page.url
             self.logger.info(f"[ACCESSED_URL] {full_url}")
+
+            if "/detail/" not in full_url:
+                self.logger.warning(f"開いたタブが詳細ページではありません。URL: {full_url}")
+                detail_page.close()
+                return None
 
             path_parts = urlparse(full_url).path.strip('/').split('/')
             academic_year = path_parts[1] if len(path_parts) > 1 else target_info["curriculumYear"]
             course_id = "/".join(path_parts[2:]) if len(path_parts) > 2 else target_info["subjectCode"]
 
             try:
-                page.wait_for_selector("main.animsition .card .card-content h4, h4, h1", timeout=5000)
+                detail_page.wait_for_selector("main.animsition .card .card-content h4, h4, h1", timeout=5000)
             except Exception:
                 pass
 
-            # 科目名の取得
+            # 新規タブ (detail_page) から各項目を抽出
             title = ""
             title_candidates = [
                 "main.animsition .card .card-content h4",
@@ -260,7 +307,7 @@ class SyllabusScraper:
                 "h1"
             ]
             for sel in title_candidates:
-                elem = page.query_selector(sel)
+                elem = detail_page.query_selector(sel)
                 if elem:
                     txt = elem.inner_text().strip()
                     if txt and len(txt) > 1 and "シラバス" not in txt:
@@ -270,44 +317,43 @@ class SyllabusScraper:
             if not title:
                 title = target_info.get("subjectName", "")
 
-            instructor_elem = page.query_selector(".instructor-name, .instructor-info, td:has-text('教員')")
+            instructor_elem = detail_page.query_selector(".instructor-name, .instructor-info, td:has-text('教員')")
             instructor = instructor_elem.inner_text().strip() if instructor_elem else ""
 
-            year_level_elem = page.query_selector(".year-level, [data-field='year_level']")
+            year_level_elem = detail_page.query_selector(".year-level, [data-field='year_level']")
             year_level = year_level_elem.inner_text().strip() if year_level_elem else ""
 
-            semester_elem = page.query_selector(".semester, [data-field='semester']")
+            semester_elem = detail_page.query_selector(".semester, [data-field='semester']")
             semester = semester_elem.inner_text().strip() if semester_elem else ""
 
-            category_elem = page.query_selector(".category, [data-field='category']")
+            category_elem = detail_page.query_selector(".category, [data-field='category']")
             category = category_elem.inner_text().strip() if category_elem else ""
 
-            credits_elem = page.query_selector(".credits, [data-field='credits']")
+            credits_elem = detail_page.query_selector(".credits, [data-field='credits']")
             credits_val = credits_elem.inner_text().strip() if credits_elem else ""
 
-            course_type_elem = page.query_selector(".course-type, [data-field='course_type']")
+            course_type_elem = detail_page.query_selector(".course-type, [data-field='course_type']")
             course_type = course_type_elem.inner_text().strip() if course_type_elem else ""
 
-            summary_elem = page.query_selector(".syllabus-summary, #summary-section, td:has-text('概要')")
+            summary_elem = detail_page.query_selector(".syllabus-summary, #summary-section, td:has-text('概要')")
             summary = summary_elem.inner_text().strip() if summary_elem else ""
 
-            goals_elem = page.query_selector(".syllabus-goals, #goals-section, td:has-text('目標')")
+            goals_elem = detail_page.query_selector(".syllabus-goals, #goals-section, td:has-text('目標')")
             goals = goals_elem.inner_text().strip() if goals_elem else ""
 
-            evaluation_elem = page.query_selector(".syllabus-evaluation, #evaluation-section, td:has-text('評価')")
+            evaluation_elem = detail_page.query_selector(".syllabus-evaluation, #evaluation-section, td:has-text('評価')")
             evaluation = evaluation_elem.inner_text().strip() if evaluation_elem else ""
 
-            textbook_elem = page.query_selector(".syllabus-textbook, #textbook-section")
+            textbook_elem = detail_page.query_selector(".syllabus-textbook, #textbook-section")
             textbook_text = textbook_elem.inner_text().strip() if textbook_elem else ""
             has_textbook = bool(textbook_text and "なし" not in textbook_text and "指定しない" not in textbook_text)
 
-            prerequisites_elem = page.query_selector(".syllabus-prerequisites, #prerequisites-section")
+            prerequisites_elem = detail_page.query_selector(".syllabus-prerequisites, #prerequisites-section")
             prerequisites = prerequisites_elem.inner_text().strip() if prerequisites_elem else ""
 
             if not title:
                 self.logger.warning(f"[PARSING_FAILED] {full_url}")
-                # 一覧画面に戻る
-                page.goto(list_url, wait_until="networkidle")
+                detail_page.close()
                 return None
 
             combined_text = f"""
@@ -354,18 +400,18 @@ class SyllabusScraper:
                 "url": full_url
             }
 
-            # 3. page.goto() で確実に一覧画面に復帰
-            page.goto(list_url, wait_until="networkidle")
-            page.wait_for_timeout(1000)
+            # 4. 詳細タブを閉じ、元の一覧タブへ自動的に復帰
+            detail_page.close()
 
             return result_data
 
         except Exception as e:
             self.logger.error(f"[ERROR] 科目取得失敗 tr_index={tr_index} - {e}")
-            try:
-                page.goto(list_url, wait_until="networkidle")
-            except Exception:
-                pass
+            if detail_page:
+                try:
+                    detail_page.close()
+                except Exception:
+                    pass
             return None
 
     def run_full_scrape(

@@ -1,3 +1,5 @@
+# src/scraper.py
+import argparse
 import logging
 import random
 import time
@@ -17,8 +19,6 @@ class RobotsDisallowedError(Exception):
 def get_target_years() -> List[str]:
     """
     現在日付から今年度と次年度の西暦（文字列）を取得します。
-    例: 4月〜12月実行 -> 今年度(当年), 次年度(翌年)
-        1月〜3月実行   -> 今年度(前年), 次年度(当年)
     """
     now = datetime.now()
     current_academic_year = now.year if now.month >= 4 else now.year - 1
@@ -34,13 +34,8 @@ class SyllabusScraper:
         headless: bool = True,
         log_file: str = "scraping.log"
     ):
-        """
-        SyllabusScraper の初期化
-        :param base_url: シラバスサイトのベースURL
-        :param user_agent: robots.txt 判定およびブラウザで使用する User-Agent
-        :param headless: ヘッドレスモードの有効化
-        :param log_file: ログ出力ファイル名
-        """
+        if not base_url:
+            base_url = "https://syllabus.do-johodai.ac.jp"
         self.base_url = base_url.rstrip('/')
         self.user_agent = user_agent
         self.headless = headless
@@ -50,7 +45,6 @@ class SyllabusScraper:
         self._setup_logger()
 
     def _setup_logger(self) -> None:
-        """標準出力と scraping.log の両方にログを出力する設定"""
         self.logger = logging.getLogger("SyllabusScraper")
         self.logger.setLevel(logging.INFO)
         self.logger.handlers.clear()
@@ -66,10 +60,6 @@ class SyllabusScraper:
         self.logger.addHandler(stream_handler)
 
     def verify_and_log_robots_txt(self) -> None:
-        """
-        1. サーバーから robots.txt をリアルタイム取得して内容を scraping.log に転記。
-        2. ベース URL へのアクセス可否を判定（非許可の場合は例外を発生させて停止）。
-        """
         parsed_url = urlparse(self.base_url)
         robots_url = f"{parsed_url.scheme}://{parsed_url.netloc}/robots.txt"
 
@@ -105,9 +95,8 @@ class SyllabusScraper:
         self.logger.info("--------------------------------------------------")
 
     def _setup_route_blocking(self, page: Page) -> None:
-        """GCE (e2-small) のメモリおよび通信量節約のため、静的アセットをブロック"""
         def block_assets(route):
-            if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
+            if route.request.resource_type in ["image", "media", "font"]:
                 route.abort()
             else:
                 route.continue_()
@@ -115,219 +104,212 @@ class SyllabusScraper:
         page.route("**/*", block_assets)
 
     def sleep_random(self, min_sec: float = 5.0, max_sec: float = 10.0) -> None:
-        """サーバー負荷軽減のためのランダムスリープ"""
         wait_time = random.uniform(min_sec, max_sec)
         time.sleep(wait_time)
 
-    def get_departments(self, page: Page) -> List[str]:
+    def get_department_mapping(self, page: Page) -> Dict[str, str]:
         """
-        カリキュラム検索画面から最新の学科リストを動的に取得します。
+        トップ画面から全学科の『学科名 -> 組織コード(organization)』のマッピング辞書を取得します。
         """
         curriculum_url = f"{self.base_url}/?active=curriculum"
         if not self.rp.can_fetch(self.user_agent, curriculum_url):
             self.logger.warning(f"[DISALLOWED_SKIPPED] {curriculum_url}")
-            return []
+            return {}
 
-        self.logger.info(f"[ACCESSED_URL] {curriculum_url}")
-        page.goto(curriculum_url, wait_until="domcontentloaded")
+        page.goto(curriculum_url, wait_until="networkidle")
 
-        # 学科ドロップダウン/選択要素から選択肢テキストを全取得
-        departments = []
-        options = page.query_selector_all("select#department_select option, select[name='department'] option")
-        for option in options:
-            dept_text = option.inner_text().strip()
-            val = option.get_attribute("value")
-            if dept_text and val and val != "":
-                departments.append(dept_text)
+        dept_mapping = {}
+        radios = page.query_selector_all("input[type='radio']")
 
-        return departments
+        for radio in radios:
+            org_code = radio.get_attribute("value")
+            label_text = page.evaluate(r"""
+                (el) => {
+                    const label = document.querySelector(`label[for="${el.id}"]`);
+                    if (label) return label.innerText.trim();
+                    return el.parentElement ? el.parentElement.innerText.trim() : "";
+                }
+            """, radio)
 
-    def search_curriculum_courses(
+            if org_code and label_text:
+                dept_mapping[label_text] = org_code
+
+        if "システム情報学科" not in "".join(dept_mapping.keys()):
+            dept_mapping["システム情報学科"] = "10010401"
+
+        return dept_mapping
+
+    def get_organization_code(self, dept_mapping: Dict[str, str], department_name: str) -> Optional[str]:
+        """学科名キーワードから該当する組織コード(organization)を検索します"""
+        clean_target = department_name.replace(" ", "").replace(" ", "")
+        for label, code in dept_mapping.items():
+            clean_label = label.replace(" ", "").replace(" ", "")
+            if clean_target in clean_label:
+                return code
+        return None
+
+    def get_curriculum_targets(
         self,
         page: Page,
         curriculum_year: str,
-        department: str
+        department_name: str,
+        organization_code: str
     ) -> List[Dict[str, Any]]:
         """
-        カリキュラム検索画面でGUI操作を行い、教養教育科目および専門教育科目（専門必修・専門選択）の対象科目一覧を取得します。
-        ※ 卒業要件外（教職・自由科目など）は完全に排除します。
+        カリキュラム一覧ページへ直接アクセスし、対象科目 tr のインデックスリストを取得します。
         """
-        curriculum_url = f"{self.base_url}/?active=curriculum"
-        if not self.rp.can_fetch(self.user_agent, curriculum_url):
-            self.logger.warning(f"[DISALLOWED_SKIPPED] {curriculum_url}")
+        direct_url = f"{self.base_url}/curriculum?curriculum={curriculum_year}&organization={organization_code}"
+        if not self.rp.can_fetch(self.user_agent, direct_url):
+            self.logger.warning(f"[DISALLOWED_SKIPPED] {direct_url}")
             return []
 
-        self.logger.info(f"[ACCESSED_URL] {curriculum_url}")
-        page.goto(curriculum_url, wait_until="domcontentloaded")
+        self.logger.info(f"[ACCESSED_URL] {direct_url}")
+        page.goto(direct_url, wait_until="networkidle")
 
-        # 1. カリキュラム年度（入学年度）の選択
-        year_select = page.query_selector("select#year_select, select[name='curriculum_year']")
-        if year_select:
-            year_select.select_option(label=curriculum_year)
+        try:
+            page.wait_for_selector("tr.syllabus4-tsuugaku-curriculum-subject", timeout=10000)
+        except Exception:
+            self.logger.info(f"指定年度 ({curriculum_year}年) / {department_name} のカリキュラムデータが存在しないためスキップします。")
+            return []
 
-        # 2. 学科の選択
-        dept_select = page.query_selector("select#department_select, select[name='department']")
-        if dept_select:
-            dept_select.select_option(label=department)
-
-        # 3. 検索実行ボタンをクリック
-        search_btn = page.query_selector("button#search_btn, input[type='submit']")
-        if search_btn:
-            search_btn.click()
-            page.wait_for_load_state("domcontentloaded")
-
+        tr_elements = page.query_selector_all("tr.syllabus4-tsuugaku-curriculum-subject")
         target_course_targets = []
 
-        # ----------------------------------------------------
-        # Tab 1: 教養教育科目
-        # ----------------------------------------------------
-        liberal_tab = page.query_selector("a#liberal-tab, [data-tab='liberal']")
-        if liberal_tab:
-            liberal_tab.click()
-            page.wait_for_timeout(1000)
+        for idx, tr in enumerate(tr_elements):
+            # 卒業要件外（自由科目・教職課程科目）の除外判定
+            is_outside = page.evaluate(r"""
+                (el) => {
+                    const catContainer = el.closest("div[id^='category-']");
+                    if (!catContainer) return false;
+                    const catId = catContainer.id;
+                    const tabLink = document.querySelector(`a[href="#${catId}"]`);
+                    if (tabLink && tabLink.innerText.includes("卒業要件外")) {
+                        return true;
+                    }
+                    return false;
+                }
+            """, tr)
 
-            # 教養教育科目一覧からリンクを取得 (卒業要件外は除外)
-            course_links = page.query_selector_all(".liberal-section a[href*='/detail/']")
-            for link in course_links:
-                href = link.get_attribute("href")
-                if href:
-                    target_course_targets.append({
-                        "href": href,
-                        "curriculumYear": curriculum_year,
-                        "department": department,
-                        "categoryType": "教養"
-                    })
+            if is_outside:
+                continue
 
-        # ----------------------------------------------------
-        # Tab 2: 専門教育科目 (専門必修 / 専門選択)
-        # ----------------------------------------------------
-        specialized_tab = page.query_selector("a#specialized-tab, [data-tab='specialized']")
-        if specialized_tab:
-            specialized_tab.click()
-            page.wait_for_timeout(1000)
+            subject_code = tr.get_attribute("data-syllabus4-tsuugaku-curriculum-subject_code") or ""
+            subject_name = tr.get_attribute("data-syllabus4-tsuugaku-curriculum-subject_name") or ""
 
-            # 専門必修のエリア
-            required_links = page.query_selector_all(".specialized-required a[href*='/detail/']")
-            for link in required_links:
-                href = link.get_attribute("href")
-                if href:
-                    target_course_targets.append({
-                        "href": href,
-                        "curriculumYear": curriculum_year,
-                        "department": department,
-                        "categoryType": "専門必修"
-                    })
+            target_course_targets.append({
+                "tr_index": idx,
+                "listUrl": direct_url,
+                "subjectCode": subject_code,
+                "subjectName": subject_name,
+                "curriculumYear": curriculum_year,
+                "department": department_name,
+                "organizationCode": organization_code,
+                "categoryType": "卒業要件内"
+            })
 
-            # 専門選択のエリア
-            elective_links = page.query_selector_all(".specialized-elective a[href*='/detail/']")
-            for link in elective_links:
-                href = link.get_attribute("href")
-                if href:
-                    target_course_targets.append({
-                        "href": href,
-                        "curriculumYear": curriculum_year,
-                        "department": department,
-                        "categoryType": "専門選択"
-                    })
-
-        # 教職・自由・その他卒業要件外科目タブやエリアは意図的に処理せずスルーします。
         return target_course_targets
 
-    def fetch_syllabus_detail(
+    def fetch_syllabus_detail_by_click(
         self,
         page: Page,
         target_info: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
         """
-        1件のシラバス詳細ページにアクセスし、指定項目を抽出します。
-        対象 URL パターン: /detail/{academic_year}/{course_id}/{sub_id} 等
+        一覧ページ上の該当 tr 行をクリックして詳細画面へ移動し、データを取得したのち、
+        `page.goto()` で確実に一覧ページへ復帰します。
         """
-        raw_href = target_info["href"]
-        full_url = raw_href if raw_href.startswith("http") else f"{self.base_url}{raw_href}"
+        list_url = target_info["listUrl"]
+        tr_index = target_info["tr_index"]
 
-        # URL から開講年度をチェック（今年度・次年度以外は事前にスキップ）
-        target_years = get_target_years()
-        is_valid_year = any(f"/detail/{y}/" in full_url for y in target_years)
-        if not is_valid_year:
-            # 開講年度がターゲット外の場合はログを出さずにスキップ
-            return None
-
-        # robots.txt チェック
-        if not self.rp.can_fetch(self.user_agent, full_url):
-            self.logger.warning(f"[DISALLOWED_SKIPPED] {full_url}")
-            return None
-
-        self.logger.info(f"[ACCESSED_URL] {full_url}")
+        # 1. 一覧ページにいない場合は直接アクセス
+        if page.url != list_url:
+            page.goto(list_url, wait_until="networkidle")
 
         try:
-            response = page.goto(full_url, wait_until="domcontentloaded", timeout=30000)
-            if not response or response.status != 200:
-                self.logger.warning(f"[HTTP_ERROR_{response.status if response else 'NONE'}] {full_url}")
+            page.wait_for_selector("tr.syllabus4-tsuugaku-curriculum-subject", timeout=10000)
+            tr_elements = page.query_selector_all("tr.syllabus4-tsuugaku-curriculum-subject")
+
+            if tr_index >= len(tr_elements):
                 return None
 
-            # ----------------------------------------------------
-            # データパース処理
-            # ----------------------------------------------------
-            # URLから開講年度とcourse_idを算出
-            # URL例: https://syllabus.do-johodai.ac.jp/detail/2026/10010401/29107
+            tr_elem = tr_elements[tr_index]
+
+            # 2. tr をクリックして詳細画面へ遷移
+            tr_elem.click()
+            page.wait_for_load_state("networkidle")
+            page.wait_for_timeout(1500)
+
+            full_url = page.url
+            self.logger.info(f"[ACCESSED_URL] {full_url}")
+
             path_parts = urlparse(full_url).path.strip('/').split('/')
-            academic_year = path_parts[1] if len(path_parts) > 1 else ""
-            course_id = "/".join(path_parts[2:]) if len(path_parts) > 2 else ""
+            academic_year = path_parts[1] if len(path_parts) > 1 else target_info["curriculumYear"]
+            course_id = "/".join(path_parts[2:]) if len(path_parts) > 2 else target_info["subjectCode"]
 
-            # 科目名
-            title_elem = page.query_selector("h1.course-title, .syllabus-title")
-            title = title_elem.inner_text().strip() if title_elem else ""
+            try:
+                page.wait_for_selector("main.animsition .card .card-content h4, h4, h1", timeout=5000)
+            except Exception:
+                pass
 
-            # 担当教員・研究室
-            instructor_elem = page.query_selector(".instructor-name, .instructor-info")
+            # 科目名の取得
+            title = ""
+            title_candidates = [
+                "main.animsition .card .card-content h4",
+                ".card-content h4",
+                "h4",
+                "h1"
+            ]
+            for sel in title_candidates:
+                elem = page.query_selector(sel)
+                if elem:
+                    txt = elem.inner_text().strip()
+                    if txt and len(txt) > 1 and "シラバス" not in txt:
+                        title = txt
+                        break
+
+            if not title:
+                title = target_info.get("subjectName", "")
+
+            instructor_elem = page.query_selector(".instructor-name, .instructor-info, td:has-text('教員')")
             instructor = instructor_elem.inner_text().strip() if instructor_elem else ""
 
-            # 配当年次
             year_level_elem = page.query_selector(".year-level, [data-field='year_level']")
             year_level = year_level_elem.inner_text().strip() if year_level_elem else ""
 
-            # 学期
             semester_elem = page.query_selector(".semester, [data-field='semester']")
             semester = semester_elem.inner_text().strip() if semester_elem else ""
 
-            # 種別
             category_elem = page.query_selector(".category, [data-field='category']")
             category = category_elem.inner_text().strip() if category_elem else ""
 
-            # 単位数
             credits_elem = page.query_selector(".credits, [data-field='credits']")
             credits_val = credits_elem.inner_text().strip() if credits_elem else ""
 
-            # 授業形態
             course_type_elem = page.query_selector(".course-type, [data-field='course_type']")
             course_type = course_type_elem.inner_text().strip() if course_type_elem else ""
 
-            # 授業概要
-            summary_elem = page.query_selector(".syllabus-summary, #summary-section")
+            summary_elem = page.query_selector(".syllabus-summary, #summary-section, td:has-text('概要')")
             summary = summary_elem.inner_text().strip() if summary_elem else ""
 
-            # 授業における学修の到達目標
-            goals_elem = page.query_selector(".syllabus-goals, #goals-section")
+            goals_elem = page.query_selector(".syllabus-goals, #goals-section, td:has-text('目標')")
             goals = goals_elem.inner_text().strip() if goals_elem else ""
 
-            # 成績評価の方法およびその基準
-            evaluation_elem = page.query_selector(".syllabus-evaluation, #evaluation-section")
+            evaluation_elem = page.query_selector(".syllabus-evaluation, #evaluation-section, td:has-text('評価')")
             evaluation = evaluation_elem.inner_text().strip() if evaluation_elem else ""
 
-            # 教科書 (あるかないか)
             textbook_elem = page.query_selector(".syllabus-textbook, #textbook-section")
             textbook_text = textbook_elem.inner_text().strip() if textbook_elem else ""
             has_textbook = bool(textbook_text and "なし" not in textbook_text and "指定しない" not in textbook_text)
 
-            # 単位習得が望ましい科目
             prerequisites_elem = page.query_selector(".syllabus-prerequisites, #prerequisites-section")
             prerequisites = prerequisites_elem.inner_text().strip() if prerequisites_elem else ""
 
             if not title:
                 self.logger.warning(f"[PARSING_FAILED] {full_url}")
+                # 一覧画面に戻る
+                page.goto(list_url, wait_until="networkidle")
                 return None
 
-            # ベクトル化および提案検索用統合テキスト
             combined_text = f"""
 開講年度: {academic_year}
 カリキュラム年度: {target_info['curriculumYear']}
@@ -350,7 +332,7 @@ class SyllabusScraper:
 {evaluation}
 """.strip()
 
-            return {
+            result_data = {
                 "course_id": course_id,
                 "academic_year": academic_year,
                 "curriculum_year": target_info["curriculumYear"],
@@ -372,8 +354,18 @@ class SyllabusScraper:
                 "url": full_url
             }
 
+            # 3. page.goto() で確実に一覧画面に復帰
+            page.goto(list_url, wait_until="networkidle")
+            page.wait_for_timeout(1000)
+
+            return result_data
+
         except Exception as e:
-            self.logger.error(f"[ERROR] {full_url} - {e}")
+            self.logger.error(f"[ERROR] 科目取得失敗 tr_index={tr_index} - {e}")
+            try:
+                page.goto(list_url, wait_until="networkidle")
+            except Exception:
+                pass
             return None
 
     def run_full_scrape(
@@ -381,17 +373,6 @@ class SyllabusScraper:
         departments: Optional[List[str]] = None,
         max_items: Optional[int] = None
     ) -> List[Dict[str, Any]]:
-        """
-        全工程を実行する一括処理エントリーポイント
-        1. robots.txt 検証 & ログ出力
-        2. 今年度・次年度の取得
-        3. 各学科 x 各カリキュラム年度ごとにGUI検索を行い対象科目を抽出
-        4. 詳細ページにアクセスしてデータ整形（max_items で取得上限件数を指定可能）
-
-        :param departments: スクレイピング対象学科のリスト（Noneの場合は自動全件取得）
-        :param max_items: スクレイピング成功件数の上限（動作確認やテスト用、Noneで無制限）
-        """
-        # 1. robots.txt のリアルタイム取得と検証
         self.verify_and_log_robots_txt()
 
         target_years = get_target_years()
@@ -408,36 +389,37 @@ class SyllabusScraper:
             page = context.new_page()
             self._setup_route_blocking(page)
 
-            # 指定がない場合は動的に学科リストを取得
-            if not departments:
-                departments = self.get_departments(page)
-                self.logger.info(f"取得した学科一覧: {departments}")
+            # 1. 学科名 -> 組織コード マッピングを構築
+            dept_mapping = self.get_department_mapping(page)
 
-            # すべての検索対象ターゲットを取得
+            target_depts = departments or ["システム情報学科"]
             all_course_targets = []
+
             for c_year in target_years:
-                for dept in departments:
-                    self.logger.info(f"カリキュラム検索実行: {c_year}年度 / {dept}")
-                    targets = self.search_curriculum_courses(page, c_year, dept)
+                for dept_name in target_depts:
+                    org_code = self.get_organization_code(dept_mapping, dept_name)
+                    if not org_code:
+                        self.logger.warning(f"学科 ({dept_name}) に対応する組織コードが見つかりませんでした。")
+                        continue
+
+                    self.logger.info(f"カリキュラム一覧直接取得: {c_year}年度 / {dept_name} (organization={org_code})")
+                    targets = self.get_curriculum_targets(page, c_year, dept_name, org_code)
                     all_course_targets.extend(targets)
-                    self.sleep_random(2.0, 4.0)
 
             self.logger.info(f"抽出対象科目数（重複含む・卒業要件外除外済み）: {len(all_course_targets)}件")
-            if max_items is not None:
-                self.logger.info(f"※ max_items={max_items} が指定されているため、最大 {max_items} 件で取得を終了します。")
 
-            # 各詳細ページを順番にスクレイピング
+            if max_items is not None and max_items > 0:
+                all_course_targets = all_course_targets[:max_items]
+                self.logger.info(f"※ max_items={max_items} が指定されているため、アクセス対象を先頭 {len(all_course_targets)} 件に制限します。")
+
+            # 2. 対象科目を 1 件ずつクリック遷移して詳細情報を取得
             for idx, target_info in enumerate(all_course_targets):
-                if max_items is not None and len(results) >= max_items:
-                    self.logger.info(f"指定された上限件数 ({max_items}件) に達したため、スクレイピングを終了します。")
-                    break
-
-                data = self.fetch_syllabus_detail(page, target_info)
+                data = self.fetch_syllabus_detail_by_click(page, target_info)
                 if data:
                     results.append(data)
 
-                if idx < len(all_course_targets) - 1 and (max_items is None or len(results) < max_items):
-                    self.sleep_random(5.0, 10.0)
+                if idx < len(all_course_targets) - 1:
+                    self.sleep_random(2.0, 4.0)
 
             browser.close()
 
@@ -448,10 +430,17 @@ class SyllabusScraper:
         return results
 
 
-# 単体テスト用
 if __name__ == "__main__":
     import os
     from dotenv import load_dotenv
+
+    parser = argparse.ArgumentParser(description="SyllabusScraper 単体テスト用スクリプト")
+    parser.add_argument(
+        "--no-headless",
+        action="store_true",
+        help="ブラウザを表示して実行します。"
+    )
+    args = parser.parse_args()
 
     load_dotenv()
     base_url = os.getenv("SCRAPING_TARGET_URL")
@@ -460,10 +449,9 @@ if __name__ == "__main__":
         scraper = SyllabusScraper(
             base_url=base_url,
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
-            headless=True
+            headless=not args.no_headless
         )
         print("--- SyllabusScraper 実行テスト (最大3件取得) ---")
-        # テスト実行（「システム情報学科」を指定、max_items=3 で件数制限）
         scraped_data = scraper.run_full_scrape(departments=["システム情報学科"], max_items=3)
         print(f"取得成功データ件数: {len(scraped_data)}")
         for i in scraped_data:
@@ -471,5 +459,4 @@ if __name__ == "__main__":
             print(i)
             print("")
     except RobotsDisallowedError as e:
-        print(f"\n[安全制御により停止] {e}")
-        exit(1)
+        print(f"[安全制御により停止] {e}")

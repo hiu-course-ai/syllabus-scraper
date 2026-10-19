@@ -49,7 +49,7 @@ def run_pipeline(
 
     # 1. 環境変数のロードと確認
     load_dotenv()
-    base_url = os.getenv("SCRAPING_TARGET_URL", "https://syllabus.do-johodai.ac.jp")
+    base_url = os.getenv("SCRAPING_TARGET_URL")
     gemini_key = os.getenv("GEMINI_API_KEY")
     supabase_url = os.getenv("SUPABASE_URL")
     supabase_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
@@ -76,7 +76,7 @@ def run_pipeline(
     # 3. Webスクレイピングの実行
     try:
         logger.info("Webスクレイピングを開始します...")
-        scraped_items = scraper.run_full_scrape(departments=departments)
+        scraped_items = scraper.run_full_scrape(departments=departments, max_items=args.max_items)
         total_items = len(scraped_items)
         logger.info(f"スクレイピング完了: 計 {total_items} 件の科目データを取得しました。")
     except RobotsDisallowedError as e:
@@ -150,6 +150,12 @@ if __name__ == "__main__":
         "--no-headless",
         action="store_true",
         help="ブラウザ画面を表示して動作確認する場合に指定"
+    )
+    parser.add_argument(
+    "--max-items",
+    type=int,
+    default=None,
+    help="スクレイピングする最大件数 (テスト用、例: --max-items 5)"
     )
 
     args = parser.parse_args()

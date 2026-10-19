@@ -60,3 +60,4 @@ playwright/.cache/
 *~
 .DS_Store
 Thumbs.db
+debug_*

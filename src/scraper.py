@@ -150,7 +150,7 @@ class SyllabusScraper:
     ) -> List[Dict[str, Any]]:
         """
         カリキュラム検索画面でGUI操作を行い、教養教育科目および専門教育科目（専門必修・専門選択）の対象科目一覧を取得します。
-        ※ 卒業要件外（教職・自由科目など）は対象外とします。
+        ※ 卒業要件外（教職・自由科目など）は完全に排除します。
         """
         curriculum_url = f"{self.base_url}/?active=curriculum"
         if not self.rp.can_fetch(self.user_agent, curriculum_url):
@@ -378,14 +378,18 @@ class SyllabusScraper:
 
     def run_full_scrape(
         self,
-        departments: Optional[List[str]] = None
+        departments: Optional[List[str]] = None,
+        max_items: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """
         全工程を実行する一括処理エントリーポイント
         1. robots.txt 検証 & ログ出力
         2. 今年度・次年度の取得
         3. 各学科 x 各カリキュラム年度ごとにGUI検索を行い対象科目を抽出
-        4. 詳細ページにアクセスしてデータ整形
+        4. 詳細ページにアクセスしてデータ整形（max_items で取得上限件数を指定可能）
+
+        :param departments: スクレイピング対象学科のリスト（Noneの場合は自動全件取得）
+        :param max_items: スクレイピング成功件数の上限（動作確認やテスト用、Noneで無制限）
         """
         # 1. robots.txt のリアルタイム取得と検証
         self.verify_and_log_robots_txt()
@@ -419,14 +423,20 @@ class SyllabusScraper:
                     self.sleep_random(2.0, 4.0)
 
             self.logger.info(f"抽出対象科目数（重複含む・卒業要件外除外済み）: {len(all_course_targets)}件")
+            if max_items is not None:
+                self.logger.info(f"※ max_items={max_items} が指定されているため、最大 {max_items} 件で取得を終了します。")
 
             # 各詳細ページを順番にスクレイピング
             for idx, target_info in enumerate(all_course_targets):
+                if max_items is not None and len(results) >= max_items:
+                    self.logger.info(f"指定された上限件数 ({max_items}件) に達したため、スクレイピングを終了します。")
+                    break
+
                 data = self.fetch_syllabus_detail(page, target_info)
                 if data:
                     results.append(data)
 
-                if idx < len(all_course_targets) - 1:
+                if idx < len(all_course_targets) - 1 and (max_items is None or len(results) < max_items):
                     self.sleep_random(5.0, 10.0)
 
             browser.close()
@@ -452,10 +462,14 @@ if __name__ == "__main__":
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
             headless=True
         )
-        print("--- SyllabusScraper 実行テスト ---")
-        # テスト実行（学科を絞り込んで動作確認）
-        scraped_data = scraper.run_full_scrape(departments=["システム情報学科"])
+        print("--- SyllabusScraper 実行テスト (最大3件取得) ---")
+        # テスト実行（「システム情報学科」を指定、max_items=3 で件数制限）
+        scraped_data = scraper.run_full_scrape(departments=["システム情報学科"], max_items=3)
         print(f"取得成功データ件数: {len(scraped_data)}")
+        for i in scraped_data:
+            print("")
+            print(i)
+            print("")
     except RobotsDisallowedError as e:
         print(f"\n[安全制御により停止] {e}")
         exit(1)

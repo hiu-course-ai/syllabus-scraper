@@ -1,4 +1,5 @@
 import argparse
+import json
 import logging
 import os
 import sys
@@ -34,13 +35,17 @@ def setup_logger() -> logging.Logger:
 def run_pipeline(
     departments: Optional[List[str]] = None,
     batch_size: int = 10,
-    headless: bool = True
+    headless: bool = True,
+    use_json: Optional[str] = None,
+    max_items: Optional[int] = None
 ) -> None:
     """
     データ収集・ベクトル化・DB保存の一括パイプラインを実行します。
     :param departments: スクレイピング対象学科のリスト（Noneの場合は自動全件取得）
     :param batch_size: Supabase への保存バッチサイズ
     :param headless: ブラウザのヘッドレスモードフラグ
+    :param use_json: 読み込む JSON ファイルのパス（指定時はスクレイピングをスキップ）
+    :param max_items: 処理する最大件数
     """
     logger = setup_logger()
     logger.info("==================================================")
@@ -60,34 +65,52 @@ def run_pipeline(
 
     # 2. 各モジュールの初期化
     try:
-        scraper = SyllabusScraper(
-            base_url=base_url,
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
-            headless=headless,
-            log_file="scraping.log"
-        )
         embedder = GeminiEmbedder(api_key=gemini_key)
         db = SupabaseDB(url=supabase_url, service_key=supabase_key)
-        logger.info("全モジュール (Scraper, Embedder, DB) の初期化成功")
+        logger.info("Embedder, DB モジュールの初期化成功")
     except Exception as e:
         logger.error(f"モジュール初期化エラー: {e}")
         sys.exit(1)
 
-    # 3. Webスクレイピングの実行
-    try:
-        logger.info("Webスクレイピングを開始します...")
-        scraped_items = scraper.run_full_scrape(departments=departments, max_items=args.max_items)
-        total_items = len(scraped_items)
-        logger.info(f"スクレイピング完了: 計 {total_items} 件の科目データを取得しました。")
-    except RobotsDisallowedError as e:
-        logger.error(f"robots.txt の制約により停止しました: {e}")
-        sys.exit(1)
-    except Exception as e:
-        logger.error(f"スクレイピング処理中にエラーが発生しました: {e}")
-        sys.exit(1)
+    course_items = []
 
+    # 3. データの読み込み (JSONファイル優先 or スクレイピング実行)
+    if use_json:
+        logger.info(f"【モード: JSON直読み】 スクリプトから JSON データを読み込みます: {use_json}")
+        try:
+            with open(use_json, "r", encoding="utf-8") as f:
+                course_items = json.load(f)
+            
+            if max_items is not None and max_items > 0:
+                course_items = course_items[:max_items]
+                logger.info(f"※ max-items={max_items} により先頭 {len(course_items)} 件に制限しました。")
+
+            logger.info(f"JSON 読み込み完了: 計 {len(course_items)} 件の科目データを取得しました。")
+
+        except Exception as e:
+            logger.error(f"JSON ファイルの読み込みに失敗しました: {e}")
+            sys.exit(1)
+    else:
+        logger.info("【モード: Webスクレイピング】 シラバスサイトからデータ取得を開始します")
+        try:
+            scraper = SyllabusScraper(
+                base_url=base_url,
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
+                headless=headless,
+                log_file="scraping.log"
+            )
+            course_items = scraper.run_full_scrape(departments=departments, max_items=max_items)
+            logger.info(f"スクレイピング完了: 計 {len(course_items)} 件の科目データを取得しました。")
+        except RobotsDisallowedError as e:
+            logger.error(f"robots.txt の制約により停止しました: {e}")
+            sys.exit(1)
+        except Exception as e:
+            logger.error(f"スクレイピング処理中にエラーが発生しました: {e}")
+            sys.exit(1)
+
+    total_items = len(course_items)
     if total_items == 0:
-        logger.warning("取得対象の科目データが0件のため、ベクトル化・DB保存処理をスキップします。")
+        logger.warning("対象の科目データが0件のため、ベクトル化・DB保存処理をスキップします。")
         return
 
     # 4. ベクトル化 & DB一括保存 (バッチ処理)
@@ -98,12 +121,12 @@ def run_pipeline(
     processed_batch = []
     success_count = 0
 
-    for idx, item in enumerate(scraped_items, start=1):
+    for idx, item in enumerate(course_items, start=1):
         try:
             # 768次元ベクトルの生成と付与
             item_with_vector = embedder.attach_embedding(item)
             processed_batch.append(item_with_vector)
-            logger.info(f"[{idx}/{total_items}] ベクトル化成功: {item['title']} ({item['department']})")
+            logger.info(f"[{idx}/{total_items}] ベクトル化成功: {item.get('title', '無題')} ({item.get('department', '不明')})")
 
         except Exception as e:
             logger.error(f"[{idx}/{total_items}] ベクトル化失敗 ({item.get('title', 'Unknown')}): {e}")
@@ -152,10 +175,17 @@ if __name__ == "__main__":
         help="ブラウザ画面を表示して動作確認する場合に指定"
     )
     parser.add_argument(
-    "--max-items",
-    type=int,
-    default=None,
-    help="スクレイピングする最大件数 (テスト用、例: --max-items 5)"
+        "--max-items",
+        type=int,
+        default=None,
+        help="処理する最大件数 (テスト用、例: --max-items 5)"
+    )
+    parser.add_argument(
+        "--use-json",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="指定した JSON ファイルからデータを読み込み、Webスクレイピングをスキップします (例: --use-json courses.json)"
     )
 
     args = parser.parse_args()
@@ -163,5 +193,7 @@ if __name__ == "__main__":
     run_pipeline(
         departments=args.dept,
         batch_size=args.batch_size,
-        headless=not args.no_headless
+        headless=not args.no_headless,
+        use_json=args.use_json,
+        max_items=args.max_items
     )

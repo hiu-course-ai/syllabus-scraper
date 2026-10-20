@@ -9,3 +9,6 @@ supabase==2.11.0
 
 # Environment Variables & Utilities
 python-dotenv==1.0.1
+
+psycopg2-binary
+pgvector

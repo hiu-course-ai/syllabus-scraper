@@ -1,0 +1,1 @@
+`python src/main.py --use-json <filepath>`でJSONファイルからデータを投入(UPSERT)

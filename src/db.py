@@ -1,4 +1,3 @@
-# src/db.py
 import os
 import logging
 from datetime import datetime
@@ -65,6 +64,7 @@ class SupabaseDB:
             ) VALUES %s
             ON CONFLICT (course_id, academic_year, department, curriculum_year) 
             DO UPDATE SET
+                category_type = EXCLUDED.category_type,
                 title = EXCLUDED.title,
                 instructor = EXCLUDED.instructor,
                 year_level = EXCLUDED.year_level,
@@ -89,6 +89,11 @@ class SupabaseDB:
             # ID が指定されていない場合は複合キーから生成
             record_id = item.get("id") or f"{item['academic_year']}_{item['course_id']}"
             
+            # category ("教養") と category_type ("必修") を連結 (例: "教養必修")
+            raw_category = item.get("category", "")
+            raw_category_type = item.get("category_type", "")
+            combined_category_type = f"{raw_category}{raw_category_type}".strip() or "卒業要件内"
+
             # ベクトルの取得 (768次元の数値リスト)
             vector_data = item.get("embedding")
 
@@ -98,7 +103,7 @@ class SupabaseDB:
                 item.get("academic_year", ""),
                 item.get("curriculum_year", ""),
                 item.get("department", ""),
-                item.get("category_type", "卒業要件内"),
+                combined_category_type,
                 item.get("title", ""),
                 item.get("instructor", ""),
                 item.get("year_level", ""),

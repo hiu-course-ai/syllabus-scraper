@@ -29,6 +29,32 @@ class SupabaseDB:
         register_vector(conn)
         return conn
 
+    def _generate_combined_text(self, item: Dict[str, Any], combined_category_type: str) -> str:
+        """JSON の各属性から検索用の combined_text を動的に生成します"""
+        has_textbook_str = "あり" if item.get("has_textbook") else "なし"
+        prerequisites_str = item.get("prerequisites") or "特になし"
+        category_str = item.get("category", "")
+
+        return f"""開講年度: {item.get('academic_year', '')}
+カリキュラム年度: {item.get('curriculum_year', '')}
+対象学科: {item.get('department', '')}
+履修区分: {combined_category_type}
+科目名: {item.get('title', '')}
+科目ID: {item.get('course_id', '')}
+担当教員・研究室: {item.get('instructor', '')}
+配当年次: {item.get('year_level', '')} | 学期: {item.get('semester', '')} | 種別: {category_str} | 単位数: {item.get('credits', '')} | 授業形態: {item.get('course_type', '')}
+教科書: {has_textbook_str}
+単位習得が望ましい科目: {prerequisites_str}
+
+【授業概要】
+{item.get('summary', '')}
+
+【到達目標】
+{item.get('goals', '')}
+
+【成績評価の方法および基準】
+{item.get('evaluation', '')}"""
+
     def upsert_batch(self, items: List[Dict[str, Any]]) -> None:
         """
         科目データリストを pgvector 付きで一括保存 (UPSERT) します。
@@ -94,6 +120,12 @@ class SupabaseDB:
             raw_category_type = item.get("category_type", "")
             combined_category_type = f"{raw_category}{raw_category_type}".strip() or "卒業要件内"
 
+            # JSON に combined_text が存在しない場合は動的に生成
+            combined_text = item.get("combined_text")
+            if not combined_text:
+                combined_text = self._generate_combined_text(item, combined_category_type)
+
+
             # ベクトルの取得 (768次元の数値リスト)
             vector_data = item.get("embedding")
 
@@ -115,7 +147,7 @@ class SupabaseDB:
                 item.get("evaluation", ""),
                 item.get("has_textbook", False),
                 item.get("prerequisites", ""),
-                item.get("combined_text", ""),
+                combined_text,
                 item.get("url", ""),
                 vector_data,
                 now

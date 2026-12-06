@@ -498,6 +498,11 @@ class SyllabusScraper:
 
             for idx in target_indices:
                 item = link_items.nth(idx)
+                item_text = normalize_text(item.inner_text())
+                if "国際情報プログラム" in item_text:
+                    print(f"      -> スキップ（国際情報プログラム）: {item_text}")
+                    continue
+
                 try:
                     with context.expect_page(timeout=8000) as new_page_info:
                         item.scroll_into_view_if_needed()
@@ -562,6 +567,10 @@ class SyllabusScraper:
         if not department_name:
             return "", []
 
+        if "医療情報学部" in department_name:
+            print(f"\n[Phase 1] 学科 #{dept_nth} スキップ（対象外学部）: {department_name}")
+            return "", []
+
         print(f"\n[Phase 1] 学科 #{dept_nth} 開始: {department_name}")
         dept_label_el.click()
         page.wait_for_timeout(300)
@@ -584,6 +593,7 @@ class SyllabusScraper:
         if page.url != self.target_url:
             self._log_accessed_url(page.url, f"Phase 1 - search result ({department_name})")
 
+        # body > main > div:nth-child(2) > div > div.row > ul > li > a
         main_tabs = result_root.locator("div > div.row > ul > li > a")
         tab_count = main_tabs.count()
         print(f"  メインタブ数: {tab_count}")
@@ -621,6 +631,10 @@ class SyllabusScraper:
                 if max_new_needed is not None and len(collected) >= max_new_needed:
                     break
 
+                if sub_tab_name and "卒業要件外" in sub_tab_name:
+                    print(f"  [{main_tab_name} / {sub_tab_name}] 卒業要件外のためスキップ")
+                    continue
+
                 if sub_tab_el is not None:
                     sub_tab_el.click()
                     page.wait_for_timeout(400)
@@ -639,6 +653,11 @@ class SyllabusScraper:
                         break
 
                     row = subject_rows.nth(r)
+                    row_text = normalize_text(row.inner_text())
+                    if "国際情報プログラム" in row_text:
+                        print(f"    -> スキップ（国際情報プログラム）: {row_text}")
+                        continue
+
                     detail_urls = self._collect_urls_from_subject_row(
                         context, page, row, opening_year
                     )
@@ -708,6 +727,15 @@ class SyllabusScraper:
 
                 html = page.content()
                 record = parse_detail_page(html, meta)
+
+                if "国際情報プログラム" in record.get("title", ""):
+                    wait_sec = self._sleep_with_jitter()
+                    print(
+                        f"[Phase 2] ({idx}/{len(url_entries)}) スキップ（国際情報プログラム） "
+                        f"(待機 {wait_sec:.2f}秒): {record['course_id']} | {record['title']}"
+                    )
+                    continue
+
                 records.append(record)
                 dept_new_records.append(record)
                 done_keys.add(unique_key)

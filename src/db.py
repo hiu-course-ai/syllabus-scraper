@@ -14,10 +14,10 @@ class SupabaseDB:
         :param db_url: PostgreSQL 接続文字列 (postgresql://...)
         """
         self.logger = logging.getLogger("HIU_Course_AI_Pipeline")
-        
+
         # db_url が明示指定されていない場合は環境変数 DATABASE_URL を参照
         self.db_url = db_url or os.getenv("DATABASE_URL")
-        
+
         if not self.db_url:
             raise ValueError("【エラー】 DATABASE_URL が設定されていません。.env を確認してください。")
 
@@ -59,7 +59,7 @@ class SupabaseDB:
         """
         科目データリストを pgvector 付きで一括保存 (UPSERT) します。
         複合ユニークキー (course_id, academic_year, department, curriculum_year)
-        または id 重複時に最新情報で更新されます。
+        重複時に最新情報で更新されます。
         """
         if not items:
             return
@@ -90,6 +90,7 @@ class SupabaseDB:
             ) VALUES %s
             ON CONFLICT (course_id, academic_year, department, curriculum_year) 
             DO UPDATE SET
+                id = EXCLUDED.id,
                 category_type = EXCLUDED.category_type,
                 title = EXCLUDED.title,
                 instructor = EXCLUDED.instructor,
@@ -109,12 +110,20 @@ class SupabaseDB:
         """
 
         now = datetime.now()
-        records = []
+        deduped_records: Dict[tuple[str, str, str, str], tuple[Any, ...]] = {}
 
         for item in items:
-            # ID が指定されていない場合は複合キーから生成
-            record_id = item.get("id") or f"{item['academic_year']}_{item['course_id']}"
-            
+            course_id = item.get("course_id", "")
+            academic_year = item.get("academic_year", "")
+            curriculum_year = item.get("curriculum_year", "")
+            department = item.get("department", "")
+
+            # 複合ユニークキーと同じ粒度で主キー id を生成（別学科・別年度での衝突を防止）
+            record_id = (
+                item.get("id")
+                or f"{academic_year}_{curriculum_year}_{department}_{course_id}"
+            )
+
             # category ("教養") と category_type ("必修") を連結 (例: "教養必修")
             raw_category = item.get("category", "")
             raw_category_type = item.get("category_type", "")
@@ -125,16 +134,16 @@ class SupabaseDB:
             if not combined_text:
                 combined_text = self._generate_combined_text(item, combined_category_type)
 
-
             # ベクトルの取得 (768次元の数値リスト)
             vector_data = item.get("embedding")
 
-            records.append((
+            conflict_key = (course_id, academic_year, department, curriculum_year)
+            deduped_records[conflict_key] = (
                 record_id,
-                item.get("course_id", ""),
-                item.get("academic_year", ""),
-                item.get("curriculum_year", ""),
-                item.get("department", ""),
+                course_id,
+                academic_year,
+                curriculum_year,
+                department,
                 combined_category_type,
                 item.get("title", ""),
                 item.get("instructor", ""),
@@ -150,8 +159,10 @@ class SupabaseDB:
                 combined_text,
                 item.get("url", ""),
                 vector_data,
-                now
-            ))
+                now,
+            )
+
+        records = list(deduped_records.values())
 
         conn = None
         try:

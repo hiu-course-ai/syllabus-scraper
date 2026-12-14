@@ -27,3 +27,5 @@ python src/main.py --use-json data/syllabus_raw.json --limit 5
 
 全学科の本番一括収集・DB登録（件数無制限・2番目の学科から末尾まで）
 python src/main.py
+
+VM(などの非GUI環境)で実行するときは --headless を忘れずに(忘れるとエラー)

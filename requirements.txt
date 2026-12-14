@@ -1,5 +1,6 @@
 # Web Scraping
 playwright
+beautifulsoup4
 
 # AI & Vector Embedding
 google-genai

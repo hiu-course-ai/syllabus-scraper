@@ -1,5 +1,5 @@
 # Web Scraping
-playwright==1.49.1
+playwright
 
 # AI & Vector Embedding
 google-genai

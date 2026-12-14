@@ -58,8 +58,8 @@ class SupabaseDB:
     def upsert_batch(self, items: List[Dict[str, Any]]) -> None:
         """
         科目データリストを pgvector 付きで一括保存 (UPSERT) します。
-        複合ユニークキー (course_id, academic_year, department, curriculum_year)
-        重複時に最新情報で更新されます。
+        主キー id (academic_year_curriculum_year_department_course_id) を基準に
+        重複時は最新情報で上書き更新されます。
         """
         if not items:
             return
@@ -88,9 +88,12 @@ class SupabaseDB:
                 embedding,
                 updated_at
             ) VALUES %s
-            ON CONFLICT (course_id, academic_year, department, curriculum_year) 
+            ON CONFLICT (id)
             DO UPDATE SET
-                id = EXCLUDED.id,
+                course_id = EXCLUDED.course_id,
+                academic_year = EXCLUDED.academic_year,
+                curriculum_year = EXCLUDED.curriculum_year,
+                department = EXCLUDED.department,
                 category_type = EXCLUDED.category_type,
                 title = EXCLUDED.title,
                 instructor = EXCLUDED.instructor,
@@ -110,23 +113,21 @@ class SupabaseDB:
         """
 
         now = datetime.now()
-        deduped_records: Dict[tuple[str, str, str, str], tuple[Any, ...]] = {}
+        deduped_records: Dict[str, tuple[Any, ...]] = {}
 
         for item in items:
-            course_id = item.get("course_id", "")
-            academic_year = item.get("academic_year", "")
-            curriculum_year = item.get("curriculum_year", "")
-            department = item.get("department", "")
+            # 4要素を文字列化・前後空白除去して正規化
+            course_id = str(item.get("course_id") or "").strip()
+            academic_year = str(item.get("academic_year") or "").strip()
+            curriculum_year = str(item.get("curriculum_year") or "").strip()
+            department = str(item.get("department") or "").strip()
 
-            # 複合ユニークキーと同じ粒度で主キー id を生成（別学科・別年度での衝突を防止）
-            record_id = (
-                item.get("id")
-                or f"{academic_year}_{curriculum_year}_{department}_{course_id}"
-            )
+            # 複合ユニークキーと1対1で一致する主キー id を常に組み立てる
+            record_id = f"{academic_year}_{curriculum_year}_{department}_{course_id}"
 
             # category ("教養") と category_type ("必修") を連結 (例: "教養必修")
-            raw_category = item.get("category", "")
-            raw_category_type = item.get("category_type", "")
+            raw_category = str(item.get("category") or "").strip()
+            raw_category_type = str(item.get("category_type") or "").strip()
             combined_category_type = f"{raw_category}{raw_category_type}".strip() or "卒業要件内"
 
             # JSON に combined_text が存在しない場合は動的に生成
@@ -137,8 +138,8 @@ class SupabaseDB:
             # ベクトルの取得 (768次元の数値リスト)
             vector_data = item.get("embedding")
 
-            conflict_key = (course_id, academic_year, department, curriculum_year)
-            deduped_records[conflict_key] = (
+            # バッチ内で同一 record_id が重複した場合は後続データで上書き
+            deduped_records[record_id] = (
                 record_id,
                 course_id,
                 academic_year,
